@@ -248,6 +248,11 @@ impl Context {
 
     /// Set a callback notifier to be called when devices connected.
     ///
+    /// librealsense keeps one strong reference to the returned notifier for as long as it may
+    /// call the callback. That can outlive this [`Context`], because devices and pipelines keep
+    /// librealsense's own context alive, so the reference is never released and the notifier
+    /// stays valid for every callback.
+    ///
     /// # Safety
     ///
     /// This function is not intended to be called or used outside of the crate itself.
@@ -256,7 +261,6 @@ impl Context {
     pub fn get_devices_connected_notifier(
         &self,
     ) -> Result<Arc<DeviceReadyNotifier>, CouldNotSetDevicesChangedNotifierError> {
-        // Create a boxed copy of is_ready that can be passed to the callback
         let is_ready = Arc::new(DeviceReadyNotifier::new());
         let is_ready_ptr = Arc::into_raw(is_ready.clone());
 
@@ -284,9 +288,7 @@ impl Context {
             }
             if added_count > 0 {
                 log::info!("Added {} RealSense devices. Notifying...", added_count);
-                let is_ready: Arc<DeviceReadyNotifier> =
-                    Arc::from_raw(is_ready_ptr as *const DeviceReadyNotifier);
-                is_ready.notify();
+                notify_registered(is_ready_ptr);
             }
         }
 
@@ -307,5 +309,43 @@ impl Context {
         }
 
         Ok(is_ready)
+    }
+}
+
+/// Notifies the [`DeviceReadyNotifier`] registered with librealsense, borrowing it.
+///
+/// The callback can run any number of times, so it must not take ownership of the reference
+/// that librealsense holds.
+///
+/// # Safety
+///
+/// `is_ready_ptr` must come from [`Arc::into_raw`] on an `Arc<DeviceReadyNotifier>` whose strong
+/// reference is never released.
+unsafe fn notify_registered(is_ready_ptr: *mut std::os::raw::c_void) {
+    let is_ready = &*(is_ready_ptr as *const DeviceReadyNotifier);
+    is_ready.notify();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn repeated_device_added_callbacks_keep_the_notifier_alive() {
+        let is_ready = Arc::new(DeviceReadyNotifier::new());
+        let is_ready_ptr = Arc::into_raw(is_ready.clone()) as *mut std::os::raw::c_void;
+
+        for _ in 0..5 {
+            unsafe { notify_registered(is_ready_ptr) };
+        }
+
+        assert_eq!(Arc::strong_count(&is_ready), 2);
+        assert!(is_ready.wait_until_timeout(Duration::from_millis(1)));
+
+        drop(is_ready);
+        unsafe { notify_registered(is_ready_ptr) };
+
+        drop(unsafe { Arc::from_raw(is_ready_ptr as *const DeviceReadyNotifier) });
     }
 }
